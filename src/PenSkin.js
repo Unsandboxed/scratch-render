@@ -211,27 +211,6 @@ class PenSkin extends Skin {
     }
 
     /**
-     * Draw many points on the pen layer in one call.
-     * @param {PenAttributes} penAttributes - how points should be drawn.
-     * @param {Float32Array|Array<number>} points - interleaved x/y pairs: [x0, y0, x1, y1, ...].
-     * @param {number=} count - optional number of points to draw.
-     */
-    drawPoints (penAttributes, points, count) {
-        if (!points) return;
-
-        const maxFromArray = Math.floor(points.length / 2);
-        const pointsToDraw = typeof count === 'number' ? Math.min(count, maxFromArray) : maxFromArray;
-        if (pointsToDraw <= 0) return;
-
-        for (let i = 0; i < pointsToDraw; i++) {
-            const j = i * 2;
-            this._drawLineOnBuffer(penAttributes, points[j], points[j + 1], points[j], points[j + 1]);
-        }
-
-        this._silhouetteDirty = true;
-    }
-
-    /**
      * Draw a line on the pen layer.
      * @param {PenAttributes} penAttributes - how the line should be drawn.
      * @param {number} x0 - the X coordinate of the beginning of the line.

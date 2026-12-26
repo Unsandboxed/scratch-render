@@ -274,7 +274,6 @@ class RenderWebGL extends EventEmitter {
         this._cameraLockedPen = true;
         this._penDrawablesCameraX = null;
         this._penDrawablesCameraY = null;
-        this._cameraLockedPenPoints = null;
         this._penLastCameraBySkin = Object.create(null);
         this._sceneViewportSkinId = null;
 
@@ -591,29 +590,6 @@ class RenderWebGL extends EventEmitter {
 
     _setPenLastCamera (penSkinID, x, y) {
         this._penLastCameraBySkin[penSkinID] = {x, y};
-    }
-
-    _cameraLockPenPoints (points, count) {
-        if (!this._cameraLockedPen || !points) return points;
-
-        const maxFromArray = Math.floor(points.length / 2);
-        const pointsToTransform = typeof count === 'number' ? Math.min(count, maxFromArray) : maxFromArray;
-        if (pointsToTransform <= 0) return points;
-
-        const requiredLength = pointsToTransform * 2;
-        if (!this._cameraLockedPenPoints || this._cameraLockedPenPoints.length < requiredLength) {
-            this._cameraLockedPenPoints = new Float32Array(requiredLength);
-        }
-
-        const output = this._cameraLockedPenPoints;
-        const cx = this.cameraState.x;
-        const cy = this.cameraState.y;
-        for (let i = 0; i < requiredLength; i += 2) {
-            output[i] = points[i] - cx;
-            output[i + 1] = points[i + 1] - cy;
-        }
-
-        return output;
     }
 
     _updateProjection() {
@@ -2957,21 +2933,6 @@ class RenderWebGL extends EventEmitter {
         const skin = /** @type {PenSkin} */ this._allSkins[penSkinID];
         const point = this._cameraLockPenPoint(x, y);
         skin.drawPoint(penAttributes, point[0], point[1]);
-        this._setPenLastCamera(penSkinID, this.cameraState.x, this.cameraState.y);
-    }
-
-    /**
-     * Draw many points on a pen layer in one call.
-     * @param {int} penSkinID - the unique ID of a Pen Skin.
-     * @param {PenAttributes} penAttributes - how points should be drawn.
-     * @param {Float32Array|Array<number>} points - interleaved x/y pairs.
-     * @param {number=} count - optional number of points to draw.
-     */
-    penPoints (penSkinID, penAttributes, points, count) {
-        this.dirty = true;
-        this._syncPenDrawablesToCamera();
-        const skin = /** @type {PenSkin} */ this._allSkins[penSkinID];
-        skin.drawPoints(penAttributes, this._cameraLockPenPoints(points, count), count);
         this._setPenLastCamera(penSkinID, this.cameraState.x, this.cameraState.y);
     }
 
