@@ -84,8 +84,8 @@ class ShaderManager {
              * Sprite shader exports
              */
             sprite: {
-                vert: require('raw-loader!./shaders/sprite.vert'),
-                frag: require('raw-loader!./shaders/sprite.frag')
+                vert: require('./shaders/sprite.vert?raw'),
+                frag: require('./shaders/sprite.frag?raw')
             },
         };
         /* eslint-enable global-require */
