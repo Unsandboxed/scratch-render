@@ -86,29 +86,34 @@ const colorMatches = (a, b, offset) => (
     (a[2] & 0b11110000) === (b[offset + 2] & 0b11110000)
 );
 
-/**
- * Sprite Fencing - The number of pixels a sprite is required to leave remaining
- * onscreen around the edge of the staging area.
- * @type {number}
- */
-const FENCE_WIDTH = 15;
-
 // Loading text wrapper takes a while because of some of its dependencies, so only do so when needed.
 let _TextWrapper;
 const lazilyLoadTextWrapper = () => {
     if (!_TextWrapper) {
-        // eslint-disable-next-line global-require
         _TextWrapper = require('./util/text-wrapper');
     }
     return _TextWrapper;
 };
 
+const RENDERER_CSS = `.scratch-render-overlays {
+    position: absolute;
+    top: 0;
+    left: 0;
+    pointer-events: none;
+    overflow: hidden;
+}
+.scratch-render-overlays > * {
+    position: absolute;
+    top: 0;
+    left: 0;
+}
+`;
+
 let _stylesheet;
 const loadStyles = () => {
     if (!_stylesheet) {
         _stylesheet = document.createElement('style');
-        // eslint-disable-next-line global-require
-        _stylesheet.textContent = require('!raw-loader!./renderer.css');
+        _stylesheet.textContent = RENDERER_CSS;
         _stylesheet.className = 'scratch-render-styles';
         document.head.appendChild(_stylesheet);
     }
@@ -241,6 +246,12 @@ class RenderWebGL extends EventEmitter {
         /** @type {function} */
         this._exitRegion = null;
 
+        /**
+         * Reused by each stamp to avoid allocations.
+         * @type {module:twgl/m4.Mat4}
+         */
+        this._stampProjection = twgl.m4.identity();
+
         /** @type {object} */
         this._backgroundDrawRegionId = {
             enter: () => this._enterDrawBackground(),
@@ -263,7 +274,6 @@ class RenderWebGL extends EventEmitter {
         this._cameraLockedPen = true;
         this._penDrawablesCameraX = null;
         this._penDrawablesCameraY = null;
-        this._cameraLockedPenPoints = null;
         this._penLastCameraBySkin = Object.create(null);
         this._sceneViewportSkinId = null;
 
@@ -290,6 +300,10 @@ class RenderWebGL extends EventEmitter {
         this._createGeometry();
 
         this.on(RenderConstants.Events.NativeSizeChanged, this.onNativeSizeChanged);
+
+        gl.canvas.addEventListener('webglcontextlost', () => {
+            this.emit(RenderConstants.Events.ContextLost);
+        });
 
         this.setBackgroundColor(1, 1, 1);
         this.setStageSize(xLeft || -240, xRight || 240, yBottom || -180, yTop || 180);
@@ -344,7 +358,9 @@ class RenderWebGL extends EventEmitter {
             TileSkin,
             SVGSkin,
             CanvasMeasurementProvider,
-            Rectangle
+            Rectangle,
+            EffectTransform,
+            ShaderManager
         };
 
         // Renderer capability marker used by Unsandboxed extensions that require custom renderer APIs.
@@ -432,8 +448,8 @@ class RenderWebGL extends EventEmitter {
     resize (pixelsWide, pixelsTall) {
         const {canvas} = this._gl;
         const pixelRatio = window.devicePixelRatio || 1;
-        const newWidth = pixelsWide * pixelRatio;
-        const newHeight = pixelsTall * pixelRatio;
+        const newWidth = Math.round(pixelsWide * pixelRatio);
+        const newHeight = Math.round(pixelsTall * pixelRatio);
 
         // Certain operations, such as moving the color picker, call `resize` once per frame, even though the canvas
         // size doesn't change. To avoid unnecessary canvas updates, check that we *really* need to resize the canvas.
@@ -574,29 +590,6 @@ class RenderWebGL extends EventEmitter {
 
     _setPenLastCamera (penSkinID, x, y) {
         this._penLastCameraBySkin[penSkinID] = {x, y};
-    }
-
-    _cameraLockPenPoints (points, count) {
-        if (!this._cameraLockedPen || !points) return points;
-
-        const maxFromArray = Math.floor(points.length / 2);
-        const pointsToTransform = typeof count === 'number' ? Math.min(count, maxFromArray) : maxFromArray;
-        if (pointsToTransform <= 0) return points;
-
-        const requiredLength = pointsToTransform * 2;
-        if (!this._cameraLockedPenPoints || this._cameraLockedPenPoints.length < requiredLength) {
-            this._cameraLockedPenPoints = new Float32Array(requiredLength);
-        }
-
-        const output = this._cameraLockedPenPoints;
-        const cx = this.cameraState.x;
-        const cy = this.cameraState.y;
-        for (let i = 0; i < requiredLength; i += 2) {
-            output[i] = points[i] - cx;
-            output[i + 1] = points[i + 1] - cy;
-        }
-
-        return output;
     }
 
     _updateProjection() {
@@ -1267,7 +1260,6 @@ class RenderWebGL extends EventEmitter {
         this._reskin(skinId, newSkin);
     }
 
-
     /**
      * Destroy an existing skin. Do not use the skin or its ID after calling this.
      * @param {!int} skinId - The ID of the skin to destroy.
@@ -1416,9 +1408,24 @@ class RenderWebGL extends EventEmitter {
         if (index < endIndex) {
             this._drawList.splice(index, 1);
             this._updateOffsets('delete', currentLayerGroup.groupIndex);
-        } else {
-            log.warn('Could not destroy drawable that could not be found in layer group.');
             return;
+        }
+
+        // Certain custom extensions, such as SharkPool Layer Control, thoroughly corrupt internal state
+        // by rearranging drawables outside the layer they ought to belong to. This breaks a lot of things
+        // in various ways. One of the things it breaks is the loop above where we try to find the drawable
+        // by checking where its layer starts and ends. The impact of this corruption is severe enough that
+        // it's best if we work around it.
+        index = this._drawList.indexOf(drawableID);
+        if (index === -1) {
+            log.warn('Could not destroy drawable that could not be found in draw list.');
+            return;
+        }
+        this._drawList.splice(index, 1);
+        for (const groupName of this._groupOrdering) {
+            if (this._layerGroups[groupName].drawListOffset > index) {
+                this._layerGroups[groupName].drawListOffset--;
+            }
         }
     }
 
@@ -2876,13 +2883,23 @@ class RenderWebGL extends EventEmitter {
         const aabb = drawable._skin.getFenceBounds(drawable, __fenceBounds);
         const inset = Math.floor(Math.min(aabb.width, aabb.height) / 2);
 
-        const sx = this._xRight - Math.min(FENCE_WIDTH, inset);
+        if (drawable._fenceReach !== Infinity) {
+            if (Number.isNaN(inset)) {
+                // Disable fast fencing for this drawable because it's gotten itself into a strange and invalid spot.
+                drawable._fenceReach = -Infinity;
+            } else if (drawable._fenceReach === -Infinity) {
+                // It went somewhere normal. Allow fast fencing again.
+                drawable._fenceReach = drawable._calculateFenceReach();
+            }
+        }
+
+        const sx = this._xRight - Math.min(RenderConstants.FENCE_WIDTH, inset);
         if (aabb.right + dx < -sx) {
             x = Math.ceil(drawable._position[0] - (sx + aabb.right));
         } else if (aabb.left + dx > sx) {
             x = Math.floor(drawable._position[0] + (sx - aabb.left));
         }
-        const sy = this._yTop - Math.min(FENCE_WIDTH, inset);
+        const sy = this._yTop - Math.min(RenderConstants.FENCE_WIDTH, inset);
         if (aabb.top + dy < -sy) {
             y = Math.ceil(drawable._position[1] - (sy + aabb.top));
         } else if (aabb.bottom + dy > sy) {
@@ -2916,21 +2933,6 @@ class RenderWebGL extends EventEmitter {
         const skin = /** @type {PenSkin} */ this._allSkins[penSkinID];
         const point = this._cameraLockPenPoint(x, y);
         skin.drawPoint(penAttributes, point[0], point[1]);
-        this._setPenLastCamera(penSkinID, this.cameraState.x, this.cameraState.y);
-    }
-
-    /**
-     * Draw many points on a pen layer in one call.
-     * @param {int} penSkinID - the unique ID of a Pen Skin.
-     * @param {PenAttributes} penAttributes - how points should be drawn.
-     * @param {Float32Array|Array<number>} points - interleaved x/y pairs.
-     * @param {number=} count - optional number of points to draw.
-     */
-    penPoints (penSkinID, penAttributes, points, count) {
-        this.dirty = true;
-        this._syncPenDrawablesToCamera();
-        const skin = /** @type {PenSkin} */ this._allSkins[penSkinID];
-        skin.drawPoints(penAttributes, this._cameraLockPenPoints(points, count), count);
         this._setPenLastCamera(penSkinID, this.cameraState.x, this.cameraState.y);
     }
 
@@ -3163,7 +3165,7 @@ class RenderWebGL extends EventEmitter {
         const skin = /** @type {PenSkin} */ this._allSkins[penSkinID];
 
         const gl = this._gl;
-        twgl.bindFramebufferInfo(gl, skin._framebuffer);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, skin._framebuffer.framebuffer);
 
         // Limit size of viewport to the bounds around the stamp Drawable and create the projection matrix for the draw.
         // TW: We upscale the "stage space" to "screen space" and then snap the coordinates so that tiled projects
@@ -3187,7 +3189,8 @@ class RenderWebGL extends EventEmitter {
             bounds.top / quality,
             bounds.bottom / quality,
             -1,
-            1
+            1,
+            this._stampProjection
         );
 
         // Draw the stamped sprite onto the PenSkin's framebuffer.
@@ -4007,6 +4010,7 @@ class RenderWebGL extends EventEmitter {
      * SEURITY CONSIDERATIONS: It is the caller's responsibility to ensure that the @font-face
      * statements do not contain malicious styles.
      * @param {Record<string, string>} customFonts Maps full font families (with fallbacks) to @font-face statements.
+     * @returns {Promise<unknown>} Resolves when the fonts are ready to use. Never rejects.
      */
     setCustomFonts (customFonts) {
         this.customFonts = customFonts;
@@ -4033,10 +4037,9 @@ class RenderWebGL extends EventEmitter {
             typeof document.fonts.load === 'function'
         ) {
             const families = Object.keys(customFonts);
-            for (const family of families) {
-                document.fonts.load(`12px ${family}`);
-            }
+            return Promise.all(families.map(family => document.fonts.load(`12px ${family}`).catch(() => {})));
         }
+        return Promise.resolve();
     }
 }
 
